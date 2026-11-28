@@ -132,6 +132,22 @@ export class StickerLibrary {
   }
 }
 
+export const DEFAULT_STICKER_ONLY_PROBABILITY = 0.3;
+
+/** 纯图概率：非数值或 NaN 用默认 0.3；结果夹在 0..1。 */
+export function resolveStickerOnlyProbability(value: unknown): number {
+  const n = typeof value === "number" && Number.isFinite(value) ? value : DEFAULT_STICKER_ONLY_PROBABILITY;
+  return Math.min(1, Math.max(0, n));
+}
+
+/** 文字+图时是否丢字只发图：概率 ≤0 恒 false，≥1 恒 true，其余掷一次骰子。 */
+export function shouldSendStickerOnly(probability: number, random: () => number = Math.random): boolean {
+  const p = resolveStickerOnlyProbability(probability);
+  if (p <= 0) return false;
+  if (p >= 1) return true;
+  return random() < p;
+}
+
 const SILENCE_RE = /^这次不说了[。.!！]?$/;
 /** 旧格式内部标注：[表情包:名称 (id)]，兼容半角/全角括号与中英文冒号 */
 const ANNOTATION_RE = /[\[［【]\s*表情包\s*[:：]\s*([^\]］】]*)[\]］】]/g;
@@ -204,8 +220,9 @@ export function stickerPrompt(choices: StickerEntry[]): string {
     `\n[回复协议] 本轮只返回一个 JSON 对象：{"text":"要说的话","sticker":null}，不要代码围栏或解释。` +
     `text 只能是要说的话本身（纯文本）：禁止写 "[表情包:…]"、"表情包:…"、"（表情包）" 之类的内部标注，` +
     `那是内部协议，发到群里会被当成乱码；选图只走 sticker 字段，绝不把标注写进 text。` +
-    `text 是自然、简短的纯文本；${pick}，不能写路径或 URL；只发图时 text 置空；` +
-    `图已经把意思表达完整就不要再用文字重复解释，没有贴切的图就不用，别按关键词机械选图；` +
+    `text 是自然、简短的纯文本；${pick}，不能写路径或 URL；只发图时 text 置空，` +
+    `允许整轮只发一张贴切的图来表达反馈，不必为了凑字数再写文字；` +
+    `没有贴切的图就正常说话，别按关键词机械选图；图已经把意思表达完整就不要再用文字重复解释；` +
     `决定沉默时返回 {"text":"","sticker":null}。\n${list}`
   );
 }

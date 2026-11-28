@@ -134,7 +134,7 @@ try {
       pi: { command: process.execPath, args: [inlinePi], thinking: "" },
       antispam: { enabled: false },
       memory: {},
-      entertainment: { replyFrequency: 1 },
+      entertainment: { replyFrequency: 1, media: { stickerOnlyProbability: 0 } },
     }),
   );
   child = spawn(process.execPath, [path.join(temp, "src", "main.ts")], {

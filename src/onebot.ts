@@ -138,6 +138,14 @@ export class OneBotClient {
   }
 
   /**
+   * 戳一戳（NapCat 扩展 action，非 OneBot 11 标准）。user_id 是被戳的人。
+   * 失败由 OneBotApiResult 表达；连接层异常直接抛出，交给调用方处理。
+   */
+  async sendPoke(groupId: string | number, userId: string | number): Promise<OneBotApiResult> {
+    return this.call("send_poke", { group_id: groupId, user_id: userId });
+  }
+
+  /**
    * 发送群语音（record 段）。正常路径用 base64:// 内联 mp3，不落盘；
    * 只有明确的 API 拒绝才退回 os.tmpdir 临时文件重试一次，发送后立刻删除。
    * 连接层超时/断线直接抛出，不做重试（避免不确定是否已送达时重复发送）。
