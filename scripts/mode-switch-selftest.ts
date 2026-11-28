@@ -113,7 +113,7 @@ try {
     onebot: { wsUrl: `ws://127.0.0.1:${address.port}`, token: "synthetic" },
     bot: { selfId: bot, nickname: "合成机器人", owner, whitelist: [owner], atAliases: ["合成机器人"], maxConcurrent: 3, timeoutMs: 12000 },
     pi: { command: process.execPath, args: [path.join(root, "scripts", "fixtures", "pi-modes-fixture.mjs")], thinking: "", models: { test: "synthetic" }, defaultModel: "test" },
-    antispam: { enabled: false }, entertainment: { replyFrequency: 1 },
+    antispam: { enabled: false }, entertainment: { replyFrequency: 1, media: { stickerOnlyProbability: 0 } },
   }));
   child = spawn(process.execPath, [path.join(temp, "src", "main.ts")], { cwd: temp, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   child.stdout!.on("data", chunk => { output += String(chunk); }); child.stderr!.on("data", chunk => { output += String(chunk); });

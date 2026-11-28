@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { StickerLibrary, parseEntertainmentReply, stickerPrompt } from "../src/stickers.ts";
+import { StickerLibrary, parseEntertainmentReply, stickerPrompt, resolveStickerOnlyProbability, shouldSendStickerOnly } from "../src/stickers.ts";
 
 /**
  * 表情包回归（合成素材，不连接 QQ）：清单校验、冷却规则、字节保真、协议解析与回退。
@@ -113,10 +113,30 @@ try {
   assert.deepEqual(parseEntertainmentReply(""), { valid: true, text: "", sticker: null });
   console.log("PASS 协议：合法 JSON / 围栏 JSON / 纯文本兜底 / 沉默标记；坏 JSON 与带前缀 JSON 整条作废");
 
+  // ── 纯图概率：默认值、越界夹取、边界不掷骰子 ──
+  assert.equal(resolveStickerOnlyProbability(undefined), 0.3);
+  assert.equal(resolveStickerOnlyProbability(Number.NaN), 0.3);
+  assert.equal(resolveStickerOnlyProbability(-0.5), 0);
+  assert.equal(resolveStickerOnlyProbability(0), 0);
+  assert.equal(resolveStickerOnlyProbability(0.45), 0.45);
+  assert.equal(resolveStickerOnlyProbability(1), 1);
+  assert.equal(resolveStickerOnlyProbability(2), 1);
+  const noRoll = () => {
+    throw new Error("边界值不应掷骰子");
+  };
+  assert.equal(shouldSendStickerOnly(0, noRoll), false);
+  assert.equal(shouldSendStickerOnly(-3, noRoll), false);
+  assert.equal(shouldSendStickerOnly(1, noRoll), true);
+  assert.equal(shouldSendStickerOnly(5, noRoll), true);
+  assert.equal(shouldSendStickerOnly(0.5, () => 0.49), true);
+  assert.equal(shouldSendStickerOnly(0.5, () => 0.5), false);
+  console.log("PASS 纯图概率：默认 0.3、越界夹到 0/1，0 与 1 不掷骰子，中间值按随机数决定");
+
   // ── 提示词生成 ──
   const withChoices = stickerPrompt(lib.available("g7"));
   assert.match(withChoices, /happy（开心）/);
   assert.match(withChoices, /sticker 只能为上述 ID 或 null/);
+  assert.match(withChoices, /允许整轮只发一张贴切的图来表达反馈/);
   const withoutChoices = stickerPrompt([]);
   assert.match(withoutChoices, /本轮没有可用表情包/);
   assert.match(withoutChoices, /sticker 只能为 null/);

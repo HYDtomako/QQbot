@@ -19,8 +19,9 @@ import { TaskScheduler } from "./tasks.ts";
 import { ensureSchedule, setClassFilter } from "../schedule/zf.ts";
 import { prefetchLinks } from "./linktext.ts";
 import { Modes } from "./modes.ts";
+import { buildPokePrompt, cleanPokeReply, pokeBack, PokeScheduler, pokeIntent, resolvePokeSettings, shouldPokeBack } from "./poke.ts";
 import { DynamicReplyGate, estimateReplyProbability } from "./gate.ts";
-import { StickerLibrary, parseEntertainmentReply, stickerPrompt, type StickerEntry } from "./stickers.ts";
+import { StickerLibrary, parseEntertainmentReply, stickerPrompt, shouldSendStickerOnly, resolveStickerOnlyProbability, type StickerEntry } from "./stickers.ts";
 import { compactPaReply, needsPaCleanup, PA_REPLY_MAX_CHARS } from "./pa-format.ts";
 import { trySendVoice } from "./tts.ts";
 import { runVoiceSend } from "./voice-tool.ts";
@@ -51,6 +52,20 @@ const groupLastBotAt = new Map<string, number>(); // 每群：机器人上次说
 // ── 娱乐模式·主动插话：拿麦麦（MaiBot）的逻辑回归门控试跑（只对开了娱乐模式的群）──
 const ENT_RECENT_WINDOW_MS = 300_000;
 const ENT_REPLY_FREQUENCY = Math.min(1, Math.max(0, config.entertainment?.replyFrequency ?? 0.3));
+// 文字+图时丢字只发图的概率（0~1，默认 0.3）；纯图回复本来就不受影响
+const ENT_STICKER_ONLY_PROBABILITY = resolveStickerOnlyProbability(config.entertainment?.media?.stickerOnlyProbability);
+
+// ── 娱乐模式·被戳一戳：按窗口内次数冷/温/热三档降级 + 群冷却（判定见 ./poke.ts）──
+const pokeSettings = resolvePokeSettings(config.entertainment?.poke);
+const pokeScheduler = new PokeScheduler({
+  coldProbability: pokeSettings.coldProbability,
+  warmProbability: pokeSettings.warmProbability,
+  warmAt: pokeSettings.warmAt,
+  hotAt: pokeSettings.hotAt,
+  windowMs: pokeSettings.windowMs,
+  silentMs: pokeSettings.silentMs,
+  groupCooldownMs: pokeSettings.groupCooldownMs,
+});
 
 interface EntState {
   gate: DynamicReplyGate;
@@ -213,6 +228,85 @@ function recordEntertainmentDelivery(gid: string, content: string, stickerId: st
 }
 
 /**
+ * 被戳一戳：只在娱乐模式群回应。决策命中后立刻记账（群冷却），后续任何失败都不冒泡，
+ * 不打断同群其他消息；模型失败/超时用配置里的本地短句兜底，群里不回执任何调试信息。
+ * 温档是低保成本的降级回应：只回戳对方，回戳失败也不再回退文字/语音。
+ * 冷档才按 pokeBackProbability 掷一次：命中只回戳（失败回退文字），未命中走文字。
+ */
+async function handlePokeNotice(event: Record<string, unknown>): Promise<void> {
+  const poke = pokeIntent(event, {
+    selfId: config.bot.selfId,
+    isEntertainment: (gid) => modes.isEntertainment(gid),
+    enabled: pokeSettings.enabled,
+  });
+  if (!poke) return;
+  const decision = pokeScheduler.decide(poke.groupId, poke.userId, Date.now());
+  if (decision.action !== "reply") {
+    log(`[poke] 跳过 -> 群 ${poke.groupId}（${decision.reason}）`);
+    return;
+  }
+  if (decision.tier === "warm") {
+    const sent = await pokeBack(poke, (gid, uid) => client.sendPoke(gid, uid), log);
+    // 温档命中后只回戳：不发文字、不发语音，失败也到此为止。
+    if (!sent) log(`[poke] 温档回戳失败，不再发文字 -> 群 ${poke.groupId}`);
+    return;
+  }
+  if (shouldPokeBack(pokeSettings.pokeBackProbability)) {
+    const sent = await pokeBack(poke, (gid, uid) => client.sendPoke(gid, uid), log);
+    // 回戳成功即本轮结束：不发文字/语音，也不写群聊历史（冷却已由 decide 记账）
+    if (sent) return;
+  }
+  const turn = modeTurns.begin(poke.groupId);
+  try {
+    if (!turn.entertainment) return;
+    let name = groupNames.get(poke.groupId);
+    if (!name) {
+      name = (await client.getGroupName(poke.groupId)) ?? undefined;
+      if (name) groupNames.set(poke.groupId, name);
+    }
+    const prompt = buildPokePrompt({
+      groupName: name ?? poke.groupId,
+      botNickname: config.bot.nickname,
+      userName: poke.nickname ? `「${poke.nickname}」` : `（QQ ${poke.userId}）`,
+      recentChat: recentChatContext(poke.groupId, 12, true),
+    });
+    let text = "";
+    try {
+      const result = await runner.run(prompt, {
+        mode: "none", model: modelRegistry[currentModel], env: botEnv(),
+        signal: turn.signal, timeoutMs: pokeSettings.timeoutMs, priority: "interactive",
+      });
+      if (result.ok) text = cleanPokeReply(redactSensitive(stripMarkdown(result.text)), pokeSettings.maxChars);
+      else log(`[poke] 模型未返回可用回复 -> 群 ${poke.groupId}，使用本地兜底`);
+    } catch (err) {
+      log(`[poke] 模型调用异常 -> 群 ${poke.groupId}，使用本地兜底: ${err instanceof Error ? err.message : err}`);
+    }
+    if (!turn.isCurrent()) return;
+    await sendPokeReply(poke.groupId, text || pokeSettings.fallbackText, turn);
+  } catch (err) {
+    log("[poke] 处理异常:", err instanceof Error ? err.message : err);
+  } finally {
+    turn.finish();
+  }
+}
+
+/** 发送 poke 回复并记账（群聊日志、机器人发言时间、主动插话窗口）；失败只记日志。 */
+async function sendPokeReply(gid: string, text: string, turn: ReplyTurn): Promise<void> {
+  if (!text || !turn.isCurrent()) return;
+  try {
+    const sent = await client.sendMessage({ message_type: "group", group_id: gid, message: [textSegment(text)] });
+    if (sent.status !== "ok" || sent.retcode !== 0) {
+      log(`[poke] 回复发送失败 -> 群 ${gid}: retcode=${sent.retcode}`);
+      return;
+    }
+    recordEntertainmentDelivery(gid, text, null);
+    log(`[poke] 已回复 -> 群 ${gid}: ${text.slice(0, 60)}`);
+  } catch (err) {
+    log(`[poke] 回复发送异常 -> 群 ${gid}: ${err instanceof Error ? err.message : err}`);
+  }
+}
+
+/**
  * 娱乐模式回复落地：解析回复协议 → 组装文本/表情包消息 → 发送并记账。
  * 表情包按 ID 校验后发送原文件字节；图片被明确拒绝时回退纯文字；协议解析不了整条放弃。
  * 纯文字回复在发送前尝试语音（tts 关闭或条件不满足时完全按原路径发文字）。
@@ -244,6 +338,8 @@ async function sendEntertainmentReply(gid: string, raw: string, choices: Sticker
     log(`[ent] 放弃插话 -> 群 ${gid}`);
     return;
   }
+  // 文字+可用图片时才可能丢字纯图；纯图回复本来就走纯图，不额外掷骰子
+  let stickerOnly = !!image && !!text && shouldSendStickerOnly(ENT_STICKER_ONLY_PROBABILITY);
   try {
     if (!image && text && await trySendEntertainmentVoice(gid, text, turn)) {
       recordEntertainmentDelivery(gid, text, null);
@@ -260,14 +356,15 @@ async function sendEntertainmentReply(gid: string, raw: string, choices: Sticker
       let sent = await client.sendMessage({
         message_type: "group",
         group_id: gid,
-        message: [...(text ? [textSegment(text)] : []), ...(image ? [image] : [])],
+        message: stickerOnly ? [image!] : [...(text ? [textSegment(text)] : []), ...(image ? [image] : [])],
       });
       // 超时或断线无法确认送达，只对明确的 API 拒绝回退，避免重复发送
       if ((sent.status !== "ok" || sent.retcode !== 0) && image && text) {
         if (!turn.isCurrent()) return;
-        log(`[ent] 图片发送被拒绝，回退文字 -> 群 ${gid}`);
+        log(stickerOnly ? `[ent] 纯图发送失败，回退文字 -> 群 ${gid}` : `[ent] 图片发送被拒绝，回退文字 -> 群 ${gid}`);
         sent = await client.sendMessage({ message_type: "group", group_id: gid, message: [textSegment(text)] });
         sticker = undefined;
+        stickerOnly = false;
       }
       if (sent.status !== "ok" || sent.retcode !== 0) {
         log(`[ent] ${label}发送失败 -> 群 ${gid}: retcode=${sent.retcode}`);
@@ -275,7 +372,8 @@ async function sendEntertainmentReply(gid: string, raw: string, choices: Sticker
       }
     }
     const ts = Date.now();
-    const content = [text, sticker ? "[表情包]" : ""].filter(Boolean).join(" ");
+    // 命中纯图时文字已被丢弃，历史与记账只标记表情包
+    const content = stickerOnly ? "[表情包]" : [text, sticker ? "[表情包]" : ""].filter(Boolean).join(" ");
     recordEntertainmentDelivery(gid, content, sticker?.id ?? null, ts);
     log(`[ent] ${label} -> 群 ${gid}: ${content.slice(0, 80)}`);
   } catch (err) {
@@ -880,6 +978,11 @@ client.onEvent((event) => {
       mediaContext.remove(gid, id);
       appendChatRecord(gid, { kind: "recall", id });
     }
+    return;
+  }
+  // 被戳一戳（poke）：只在娱乐模式群里有概率回一句；私聊、普通模式、互戳都不处理
+  if (event.post_type === "notice" && event.notice_type === "notify" && event.sub_type === "poke") {
+    handlePokeNotice(event).catch((err) => log("[poke] 异常:", err instanceof Error ? err.message : err));
     return;
   }
   if (event.post_type !== "message") return;

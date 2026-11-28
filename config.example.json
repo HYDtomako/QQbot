@@ -61,8 +61,23 @@
   },
   "entertainment": {
     "replyFrequency": 0.3,
+    "poke": {
+      "enabled": true,
+      "coldProbability": 0.6,
+      "warmProbability": 0.3,
+      "pokeBackProbability": 0.5,
+      "warmAt": 2,
+      "hotAt": 4,
+      "windowMs": 600000,
+      "silentMs": 1800000,
+      "groupCooldownMs": 60000,
+      "timeoutMs": 20000,
+      "maxChars": 40,
+      "fallbackText": "哎哟，戳我干嘛，有话直说呗。"
+    },
     "media": {
-      "enabled": true
+      "enabled": true,
+      "stickerOnlyProbability": 0.3
     },
     "tts": {
       "enabled": false,

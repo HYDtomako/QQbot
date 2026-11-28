@@ -30,7 +30,7 @@ QQ 群/私聊 ──► NapCatQQ（OneBot 11 正向 WebSocket :3001）
 - **旧会话上下文**（新记忆未接管的范围）：5 分钟滚动窗口（`config.memory`）——窗口内续接同一 pi 会话（完整上下文）；过期后旧窗口惰性压缩成 ≤300 字摘要带入新窗口（只在实际有人回来时才花这次调用，窗口过小 <1KB 不压缩），归档 24h 后清理。**私聊按用户隔离，群聊按群共享上下文**：同群所有成员的提问与回复写入同一会话（`memory/group-<群号>.jsonl`），彼此可见；正常模式与娱乐模式回复时都会把群里最近的聊天记录（`memory/group-chat/`）附进提示词，bot 能看到大家正在聊什么（娱乐模式被 @ 接话和主动插话都带，只 @ 不说话时也有据可依）。同一上下文（私聊=用户、群聊=群）串行处理。
 - 超长回复自动分片；群聊回复以「聊天记录」卡片发送（send_forward_msg，单条）；单次处理超时 240 秒自动终止。
 - **统一走模型**：模型管理、娱乐模式开关、记忆开关、课表查询等对话都进入 pi，由模型按需调用 `model_manage` / `mode_manage` / `memory_manage` / `schedule_query` 等工具；桥接只保留触发门控、反刷屏和工具执行，不再做关键词拦截或本地代答。
-- **娱乐模式表情包**（`src/stickers.ts` + `src/gate.ts`，仅娱乐模式群）：院长说「开启/关闭娱乐模式」控制某个群（由模型调用 `mode_manage` 工具，桥接不再做关键词拦截）；开启后 bot 会像普通群友一样主动接话（概率门控）并按协议回图。图片放 `stickers/`，清单写 `stickers/manifest.json`——每条填 `id`、`file`、`name`、`description`（模型只看到 id、名称和场景描述，按聊天意图挑 ID，桥接校验后发送原文件字节）。支持 PNG、JPG/JPEG 和 GIF（单文件 ≤ 8 MiB）；新增素材跑 `npm run stickers:sync`——扫描 `stickers/` 把未登记的图片自动补进清单（名称取文件名、描述留空可后补），并列出运行时会被静默忽略的坏条目；或跑 `npm run stickers:watch` / 双击仓库根目录的 `sync-stickers.bat` 常驻监听，图片放进 `stickers/` 就自动登记。清单每次接话重新读取，改清单、换素材无需重启；同一个 ID 10 分钟内不重复，刚发过图 60 秒内不再连发；文件缺失、清单损坏或图片被拒时自动回退纯文字。
+- **娱乐模式表情包**（`src/stickers.ts` + `src/gate.ts`，仅娱乐模式群）：院长说「开启/关闭娱乐模式」控制某个群（由模型调用 `mode_manage` 工具，桥接不再做关键词拦截）；开启后 bot 会像普通群友一样主动接话（概率门控）并按协议回图。图片放 `stickers/`，清单写 `stickers/manifest.json`——每条填 `id`、`file`、`name`、`description`（模型只看到 id、名称和场景描述，按聊天意图挑 ID，桥接校验后发送原文件字节）。支持 PNG、JPG/JPEG 和 GIF（单文件 ≤ 8 MiB）；新增素材跑 `npm run stickers:sync`——扫描 `stickers/` 把未登记的图片自动补进清单（名称取文件名、描述留空可后补），并列出运行时会被静默忽略的坏条目；或跑 `npm run stickers:watch` / 双击仓库根目录的 `sync-stickers.bat` 常驻监听，图片放进 `stickers/` 就自动登记。清单每次接话重新读取，改清单、换素材无需重启；同一个 ID 10 分钟内不重复，刚发过图 60 秒内不再连发；文件缺失、清单损坏或图片被拒时自动回退纯文字。回复同时有文字和贴切的图时，会按 `media.stickerOnlyProbability`（默认 0.3）偶尔丢字只发一张图；纯图发送失败会回退刚丢弃的文字。
 
 ### 娱乐模式：看图与表情理解
 
@@ -48,12 +48,15 @@ QQ 群/私聊 ──► NapCatQQ（OneBot 11 正向 WebSocket :3001）
   "replyFrequency": 0.3,
   "media": {
     "enabled": true,
-    "model": "deepseek-flash"
+    "model": "deepseek-flash",
+    "stickerOnlyProbability": 0.3
   }
 }
 ```
 
 `media.enabled` 默认 `true`，设为 `false` 关闭后台识别，不影响 @/引用时直接附图；`media.model` 可填模型别名或 pi 规格，不填跟随当前对话模型。模型必须真正支持图片；仅在配置里声明 `image` 并不能保证远端支持。后台无工具、无会话，单 worker，最多排队 24 张，单次模型调用 45 秒、入队总截止 90 秒；交互优先，明确的抢占最多重试一次。
+
+`media.stickerOnlyProbability` 默认 `0.3`，夹在 `0~1`：娱乐模式回复同时解析出文字和可用表情包时，按该概率丢弃文字、只发那张图；本来就没有文字的纯图回复不受影响。丢字前会先确认图片可读，纯图发送被 API 拒绝或失败时立刻回退发送刚丢弃的文字，不会出现文字丢了、图也没发出去的情况；命中纯图时群聊历史和冷却记账按原有纯图路径处理。
 
 ```bash
 npm run selftest:media  # 合成图片、模拟模型和假 OneBot，不连接真实 QQ
@@ -120,6 +123,50 @@ npm run selftest:tts-fish  # 假 TTS 与本机 socks5/TLS 假服务，不联网�
 
 ```bash
 npm run selftest:voice  # mock fetch + 假 OneBot；不调用真实 TTS、不发真实 QQ 消息
+```
+
+### 娱乐模式：被戳一戳（poke）
+
+娱乐模式群里被群友「戳一戳」时，bot 会按对方戳的频率决定回不回应、回应多重。判定复用 `modes.json` 的娱乐模式群列表，不额外引入模式开关；私聊、普通模式群、用户之间互戳都不响应（只有 `target_id` 是机器人自己才算「戳我」）。
+
+按「同一用户在同一群的滚动窗口（`windowMs`，默认 10 分钟）内被戳次数」分三档降级：
+
+- **冷档**（窗口内 0~1 次）：按 `coldProbability`（默认 `0.6`）回应。命中后再按 `pokeBackProbability`（默认 `0.5`）掷一次：命中则**只回戳对方一下**（NapCat `send_poke`，参数为群号与戳机器人的人），不发消息、不写群聊历史；未命中才走原有文字回复。
+- **温档**（`warmAt` 到 `hotAt - 1` 次，默认 2~3 次）：按 `warmProbability`（默认 `0.3`）做轻回应；命中后**只回戳**，不发文字、不发语音。回戳失败只记日志，不会回退文字。
+- **热档**（≥ `hotAt` 次，默认 4 次）：完全不回应并静默，同时让该用户在该群进入 `silentMs`（默认 30 分钟）的**安静期**；安静期内该用户在本群戳都不回应，该用户在其他群仍按各自窗口正常判定，安静期结束后本群窗口重新计数。
+- 每个用户在每群**首次被戳仍必回一次**（允许走文字，并计入窗口）；但如果这次已经落在热档或安静期内，仍然不回应。
+- 群级冷却 `groupCooldownMs`（默认 60 秒）保留并优先于以上所有判定：同一群冷却期内不回应任何人的戳，冷却期内的跳过也不消耗「首次必回」。
+- 冷档回戳失败（API 返回非 `ok`、`retcode` 非 0 或连接异常）只记一条带群号和用户号的日志，随后回退到文字回复，保证戳了至少有个回应。
+- 文字回复走现有 pi 通道和当前模型（无工具、无会话），提示词要求一句话、口语、简短并贴合群里的调性；输出按 `maxChars`（默认 40）在标点处截断。TTS 与 `voice_send` 行为不变。
+- 模型失败、超时（`timeoutMs`，默认 20 秒）或输出为空时改发 `fallbackText` 本地短句：不抛错、不刷屏、不影响同群其他消息，群里也不会出现任何调试信息。
+- 「首次」、滚动窗口与安静期都只记在桥接进程内存里，**重启后重置**：重启后该用户在该群的下一次戳会再触发一次必回。模式切换会像其他回合一样取消尚未发出的 poke 回复。
+
+配置可选（缺 `poke` 段时按默认值启用；`enabled: false` 关闭；配置变更需重启桥接）：
+
+```json
+"entertainment": {
+  "poke": {
+    "enabled": true,
+    "coldProbability": 0.6,
+    "warmProbability": 0.3,
+    "pokeBackProbability": 0.5,
+    "warmAt": 2,
+    "hotAt": 4,
+    "windowMs": 600000,
+    "silentMs": 1800000,
+    "groupCooldownMs": 60000,
+    "timeoutMs": 20000,
+    "maxChars": 40,
+    "fallbackText": "哎哟，戳我干嘛，有话直说呗。"
+  }
+}
+```
+
+校验规则：概率字段夹在 `0~1`；`windowMs`、`silentMs`、`warmAt`、`hotAt` 必须是正整数，`hotAt` 必须大于 `warmAt`；不合法（负数、0、小数、NaN、阈值颠倒）一律回落默认值，不抛错；`groupCooldownMs` 允许 `0`（关闭群冷却）。
+
+```bash
+npm run selftest:poke       # 冷/温/热三档、窗口过期、本群安静期、群冷却优先、首次必回 + 假 OneBot
+npm run selftest:poke-back  # 冷/温档回戳形态、概率夹取、失败回退、不写群聊历史；不连接真实 QQ
 ```
 
 ### 模式切换与内部协议隔离
