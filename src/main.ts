@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { mkdirSync, writeFileSync, appendFileSync, existsSync, readFileSync, statSync, renameSync, readdirSync, unlinkSync, watchFile } from "node:fs";
+import { copyFileSync, mkdirSync, writeFileSync, appendFileSync, existsSync, readFileSync, statSync, renameSync, readdirSync, rmSync, unlinkSync, watchFile } from "node:fs";
 import { loadConfig } from "./config.ts";
 import { OneBotClient, type MessageSegment } from "./onebot.ts";
 import { matchMessage, type TriggeredMessage } from "./router.ts";
@@ -11,7 +11,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { describeEmoji, parseMessageContent } from "./message-content.ts";
 import { chatDate, readRecentChat, renderChatMessage, MEDIA_CONTEXT_RULES } from "./group-chat.ts";
 import { MediaContext } from "./media-context.ts";
-import { ModeTurns, groupSessionKey, type ReplyTurn } from "./mode-turns.ts";
+import { ModeTurns, type ReplyTurn } from "./mode-turns.ts";
 import { normalReplyText, recordedReplyText } from "./reply-policy.ts";
 import { buildReply, splitForCard, splitText, textSegment, MAX_SEGMENT_LEN } from "./reply.ts";
 import { Antispam } from "./antispam.ts";
@@ -162,7 +162,7 @@ async function proactiveSay(gid: string): Promise<void> {
     if (name) groupNames.set(gid, name);
     await waitForRecentMedia(gid);
     if (!turn.isCurrent()) return;
-    const ctx = recentChatContext(gid, 20, true);
+    const ctx = recentChatContext(gid, 20);
     const choices = stickerLibrary.available(gid);
     const prompt =
       `[娱乐模式·主动插话] 你是 QQ 群「${name ?? gid}」里的成员「${config.bot.nickname}」，以真实群友的口吻参与闲聊。\n` +
@@ -268,7 +268,7 @@ async function handlePokeNotice(event: Record<string, unknown>): Promise<void> {
       groupName: name ?? poke.groupId,
       botNickname: config.bot.nickname,
       userName: poke.nickname ? `「${poke.nickname}」` : `（QQ ${poke.userId}）`,
-      recentChat: recentChatContext(poke.groupId, 12, true),
+      recentChat: recentChatContext(poke.groupId, 12),
     });
     let text = "";
     try {
@@ -382,10 +382,9 @@ async function sendEntertainmentReply(gid: string, raw: string, choices: Sticker
 }
 
 /** 异步图片摘要合并回原发言；跨午夜保留前一天的近期消息。 */
-function recentChatContext(gid: string, limit: number, entertainment: boolean): string {
+function recentChatContext(gid: string, limit: number): string {
   try {
-    const entries = readRecentChat(chatLogDir, gid, limit)
-      .filter(e => e.entertainment === entertainment);
+    const entries = readRecentChat(chatLogDir, gid, limit);
     const out = entries.map(e => {
       const isBot = e.u === config.bot.selfId;
       const who = isBot ? "(你自己)" : `${e.n || e.u}（QQ ${e.u}）`;
@@ -1007,7 +1006,9 @@ client.onEvent((event) => {
 // 私聊按用户、群聊按群：群里所有成员的提问/回复写进同一个会话文件，大家共享上下文
 const memoryDir = path.join(root, "memory");
 const memoryArchiveDir = path.join(memoryDir, "archive");
+const memoryWorkDir = path.join(memoryDir, ".working");
 mkdirSync(memoryArchiveDir, { recursive: true });
+mkdirSync(memoryWorkDir, { recursive: true });
 const MEMORY_WINDOW_MS = config.memory?.windowMs ?? 300_000;
 const SUMMARIZE_MIN_BYTES = config.memory?.summarizeMinBytes ?? 1024;
 const SUMMARIZE_PROMPT =
@@ -1028,34 +1029,42 @@ async function summarizeSession(file: string, signal: AbortSignal): Promise<stri
 
 /**
  * 取得指定上下文的会话文件：窗口活跃则续接；过期则归档旧窗口并惰性生成摘要。
- * 键：私聊 `user-<QQ号>`，群聊 `group-<群号>`（整群共享一个上下文）。
+ * 键：私聊 `user-<QQ号>`，群聊 `group-shared-<群号>`（整群两种模式共享）。
  */
-async function memorySessionFor(ctxKey: string, signal: AbortSignal): Promise<{ file: string; summary: string }> {
+async function memorySessionFor(ctxKey: string, signal: AbortSignal, preserveUntilCommit: boolean): Promise<{
+  file: string; summary: string; fresh: boolean;
+}> {
   const now = Date.now();
   const file = path.join(memoryDir, `${ctxKey}.jsonl`);
   const win = sessionWindows.get(ctxKey);
   // 桥接重启后内存窗口丢失：以会话文件修改时间兜底，避免误判过期、白白压缩
   const lastActive = win?.last ?? (existsSync(file) ? statSync(file).mtimeMs : 0);
   if (now - lastActive < MEMORY_WINDOW_MS) {
-    sessionWindows.set(ctxKey, { file, last: now });
-    return { file, summary: "" };
+    if (!preserveUntilCommit) sessionWindows.set(ctxKey, { file, last: now });
+    return { file, summary: "", fresh: false };
   }
 
   // 过期：归档旧窗口并压缩（成本闸门：内容太小的窗口直接跳过总结）
   let summary = "";
+  let fresh = false;
   if (existsSync(file) && statSync(file).size >= SUMMARIZE_MIN_BYTES) {
     const stamp = new Date(now).toISOString().replace(/[:.]/g, "-");
     const archive = path.join(memoryArchiveDir, `${ctxKey}-${stamp}.jsonl`);
     try {
-      renameSync(file, archive);
+      // 摘要调用也会写会话文件。切换模式取消摘要时，原窗口仍可供下一轮使用。
+      if (preserveUntilCommit) copyFileSync(file, archive);
+      else renameSync(file, archive);
       summary = await summarizeSession(archive, signal);
-      if (summary) log(`[memory] ${ctxKey} 旧窗口已压缩（${Math.round(statSync(archive).size / 1024)}KB）`);
+      if (signal.aborted) return { file, summary: "", fresh: false };
+      fresh = true;
+      if (summary) log(`[memory] ${ctxKey} 旧窗口已压缩`);
     } catch (err) {
+      summary = "";
       log("[memory] 归档/压缩失败:", err instanceof Error ? err.message : err);
     }
   }
-  sessionWindows.set(ctxKey, { file, last: now });
-  return { file, summary };
+  if (!preserveUntilCommit) sessionWindows.set(ctxKey, { file, last: now });
+  return { file, summary, fresh };
 }
 
 /** 记忆归档清理：24 小时前的归档文件删除，控制磁盘占用。 */
@@ -1098,6 +1107,8 @@ async function handleTrigger(trigger: TriggeredMessage): Promise<void> {
 }
 
 async function handleReplyTurn(trigger: TriggeredMessage, turn: ReplyTurn): Promise<void> {
+  const isGroup = trigger.kind === "group";
+  if (isGroup && !/^[A-Za-z0-9_-]{1,64}$/.test(trigger.groupId ?? "")) return;
   const normalAtEntry = !turn.entertainment;
   const cancelled: PiResult = { ok: false, text: "模式已切换，本轮已取消", durationMs: 0 };
 
@@ -1106,21 +1117,18 @@ async function handleReplyTurn(trigger: TriggeredMessage, turn: ReplyTurn): Prom
 
   // 同一上下文串行：群聊按群共享会话文件（避免并发写同一文件），私聊按用户
   const runStart = Date.now();
-  const ctxKey = trigger.kind === "group" ? `group-${trigger.groupId}` : `user-${trigger.userId}`;
-  const sessionKey = trigger.kind === "group" ? groupSessionKey(trigger.groupId!, turn.entertainment) : ctxKey;
+  const ctxKey = isGroup ? `group-shared-${trigger.groupId}` : `user-${trigger.userId}`;
   const prev = pendingByKey.get(ctxKey) ?? Promise.resolve();
-  // 精确的开关句要能插到同群正在生成的任务前面，否则关不掉当前这一轮。
-  // 改模式仍只发生在 mode_manage 工具里，身份用本轮回环凭据，不在这里判断权限。
-  const gate = /^(?:开启|关闭)娱乐模式$/.test(trigger.text.trim())
-    ? Promise.resolve()
-    : prev.catch(() => undefined);
+  // 精确的开关句可以抢先交给模型。普通问答继续按顺序读写会话文件。
+  const modeSwitch = /^(?:开启|关闭)娱乐模式$/.test(trigger.text.trim());
+  const gate = modeSwitch ? Promise.resolve() : prev.catch(() => undefined);
   const task = gate.then(async () => {
     if (!turn.isCurrent()) return cancelled;
-    if (turn.entertainment && !trigger.images?.length) {
+    if (!modeSwitch && turn.entertainment && !trigger.images?.length) {
       await waitForRecentMedia(trigger.groupId!, trigger.userId);
     }
     if (!turn.isCurrent()) return cancelled;
-    const session = await memorySessionFor(sessionKey, turn.signal);
+    const session = modeSwitch ? undefined : await memorySessionFor(ctxKey, turn.signal, isGroup);
     if (!turn.isCurrent()) return cancelled;
     const { images, files, quotedText } = await attachments.collect(trigger);
     if (!turn.isCurrent()) return cancelled;
@@ -1135,29 +1143,42 @@ async function handleReplyTurn(trigger: TriggeredMessage, turn: ReplyTurn): Prom
     const memoBlock = sel.lines.length
       ? `[关于${trigger.kind === "group" ? "该发言者" : "该用户"}的长期记忆（共 ${sel.total} 条，以下 ${sel.lines.length} 条与本次相关；需要更多可用 recall 工具查询）]\n${sel.lines.join("\n")}\n\n`
       : "";
-    const prompt = memoBlock + (session.summary
+    const prompt = memoBlock + (session?.summary
       ? `[此前${trigger.kind === "group" ? "本群的" : "与该用户的"}对话摘要（更早内容已压缩）]\n${session.summary}\n\n`
       : "") + await buildPrompt(trigger, imagePaths.length, readyFiles, rejected, attachmentInfo);
     if (!turn.isCurrent()) return cancelled;
     maybeMergeMemories(trigger.userId).catch(() => {});
-    const result = await runner.run(prompt, {
-      mode: "web", model: modelRegistry[currentModel], sessionFile: session.file,
+    const options = {
+      mode: "web" as const, model: modelRegistry[currentModel], sessionFile: session?.file,
       env: { ...botEnv(), ...voiceCmdEnv(trigger, turn) },
       imagePaths: [...imagePaths, ...readyFiles.map((f) => f.path)], signal: turn.signal,
-    });
-    if (trigger.kind === "group" && normalAtEntry && turn.isCurrent() && result.ok
-      && normalReplyText(result.text, trigger.text) !== result.text && session.file) {
-      try {
-        if (existsSync(session.file)) {
-          renameSync(session.file, path.join(memoryArchiveDir, `protocol-${sessionKey}-${randomUUID()}.jsonl`));
+    };
+    if (!session || !isGroup) return runner.run(prompt, options);
+
+    // Pi 会在生成期间写入会话。旧模式被取消或回复协议异常时，保留上一轮已提交的群会话。
+    const workFile = path.join(memoryWorkDir, `${ctxKey}.jsonl`);
+    try {
+      if (!session.fresh && existsSync(session.file)) copyFileSync(session.file, workFile);
+      else rmSync(workFile, { force: true });
+      const result = await runner.run(prompt, { ...options, sessionFile: workFile });
+      if (result.ok && turn.isCurrent() && existsSync(workFile)) {
+        if (normalAtEntry && normalReplyText(result.text, trigger.text) !== result.text) {
+          log(`[modes] 本轮内部协议回复未写入群会话 -> ${ctxKey}`);
+        } else {
+          try {
+            renameSync(workFile, session.file);
+            sessionWindows.set(ctxKey, { file: session.file, last: Date.now() });
+          } catch { log(`[memory] 群会话保存失败 -> ${ctxKey}`); }
         }
-        sessionWindows.delete(sessionKey);
-        log(`[modes] 已隔离协议异常会话 -> ${ctxKey}`);
-      } catch { log(`[modes] 协议异常会话隔离失败 -> ${ctxKey}`); }
+      }
+      return result;
+    } finally {
+      try {
+        rmSync(workFile, { force: true });
+      } catch { log(`[memory] 群会话临时文件清理失败 -> ${ctxKey}`); }
     }
-    return result;
   });
-  pendingByKey.set(ctxKey, task);
+  if (!modeSwitch) pendingByKey.set(ctxKey, task);
   try {
   let result: PiResult;
   try { result = await task; }
@@ -1298,7 +1319,7 @@ async function buildPrompt(
   imageCount = 0,
   fileList: MaterializedFile[] = [],
   rejectedFiles: string[] = [],
-  options: { includeRecentChat?: boolean; entertainment?: boolean; missingImages?: number; quotedText?: string[] } = {},
+  options: { entertainment?: boolean; missingImages?: number; quotedText?: string[] } = {},
 ): Promise<string> {
   const roleStr = trigger.senderRole ? `，${ROLE_NAMES[trigger.senderRole] ?? trigger.senderRole}` : "";
   const who =
@@ -1330,7 +1351,7 @@ async function buildPrompt(
   const said = userText
     ? ` @你：\n${userText}${imgNote}`
     : ` @了你${imgNote || "（对方没有说其他内容）"}`;
-  const chatCtx = options.includeRecentChat === false ? "" : recentChatContext(trigger.groupId!, 20, options.entertainment === true);
+  const chatCtx = recentChatContext(trigger.groupId!, 20);
   const chatBlock =
     chatCtx && chatCtx !== "(暂无记录)" && chatCtx !== "(读取失败)"
       ? `[群里最近的聊天记录（“(你自己)”标记的是你说过的话）]\n${chatCtx}\n\n`
@@ -1663,7 +1684,7 @@ async function flushBridgeOut(): Promise<void> {
 
 log("[main] pi-napcatqq bot 启动，白名单:", [...whitelist].join(", "));
 log(`[media] 娱乐群图片理解${config.entertainment?.media?.enabled === false ? "关闭" : "开启"}（仅新消息；每条最多 3 图，后台不主动发言）`);
-log("[modes] v2 模式隔离已启用（切换取消旧任务、双向历史隔离、内部协议防漏）");
+log("[modes] 普通与娱乐模式共享同群上下文（切换取消旧任务、内部协议防漏）");
 if (config.jw?.className) setClassFilter(config.jw.className);
 setInterval(() => refreshAllRosters().catch(() => {}), 10 * 60_000).unref();
 setInterval(cleanupMemoryArchives, 30 * 60_000).unref();
