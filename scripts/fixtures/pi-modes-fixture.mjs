@@ -41,7 +41,9 @@ if (utterance === "开启娱乐模式" || utterance === "关闭娱乐模式") {
       body: JSON.stringify({ op: utterance.startsWith("开启") ? "on" : "off", group_id: "99999", asker_qq: "1" }),
     });
     const value = await response.json();
-    raw = typeof value.text === "string" ? value.text : "mode-error";
+    raw = value.ok
+      ? (entertainment ? JSON.stringify({ text: "", sticker: "happy" }) : "旧普通模式额外回复")
+      : (typeof value.text === "string" ? value.text : "mode-error");
   } catch (err) {
     raw = `mode-error ${err instanceof Error ? err.message : String(err)}`;
   }

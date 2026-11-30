@@ -514,16 +514,9 @@ function voiceCmdEnv(trigger: TriggeredMessage, turn: ReplyTurn): Record<string,
   };
 }
 
-/** 本轮 mode_manage 算出的新 modes.json。回复发出后再落盘，避免把当前回合立刻判失效。 */
-let pendingModesJson: string | null = null;
+const modeAcknowledgedTurns = new WeakSet<ReplyTurn>();
 
 function readModesRaw(): Record<string, unknown> | null {
-  if (pendingModesJson !== null) {
-    try {
-      const staged = JSON.parse(pendingModesJson) as unknown;
-      if (staged && typeof staged === "object" && !Array.isArray(staged)) return staged as Record<string, unknown>;
-    } catch { /* 改读磁盘 */ }
-  }
   try {
     if (!existsSync(modesPath)) return null;
     const parsed = JSON.parse(readFileSync(modesPath, "utf8")) as unknown;
@@ -532,11 +525,7 @@ function readModesRaw(): Record<string, unknown> | null {
   return null;
 }
 
-function stageModes(next: Record<string, unknown>): void {
-  pendingModesJson = JSON.stringify(next, null, 2) + "\n";
-}
-
-function syncModesFromDisk(): void {
+function syncModesFromDisk(except?: ReplyTurn): void {
   const before = new Set(modes.listEntertainment());
   modes.reload();
   const after = new Set(modes.listEntertainment());
@@ -544,23 +533,11 @@ function syncModesFromDisk(): void {
   for (const gid of new Set([...before, ...after])) {
     if (before.has(gid) === after.has(gid)) continue;
     changed = true;
-    modeTurns.invalidate(gid);
+    modeTurns.invalidate(gid, except);
     entStates.delete(gid);
     if (!after.has(gid)) mediaContext.cancelGroup(gid);
   }
   if (changed) log(`[modes] 娱乐模式配置变更 → 已开启：${[...after].join("、") || "无"}`);
-}
-
-function commitModes(): void {
-  if (pendingModesJson === null) return;
-  const body = pendingModesJson;
-  pendingModesJson = null;
-  try {
-    writeFileSync(modesPath, body);
-    syncModesFromDisk();
-  } catch (err) {
-    log("[modes] 写入失败:", err instanceof Error ? err.message : err);
-  }
 }
 
 const gugaMailbox = createGugaMailbox(path.join(root, "memory", "bridge"));
@@ -631,7 +608,7 @@ const voiceCmdServer = createServer(async (req, res) => {
       respondJson(res, parsed.status, false, parsed.text);
       return;
     }
-    if (!entry.turn.isCurrent()) {
+    if (!entry.turn.isCurrent() || modeAcknowledgedTurns.has(entry.turn)) {
       const ended = route === "voice" ? "本轮已结束，语音未发送。"
         : route === "tell" ? "本轮已结束，没有转达。"
         : route === "model" ? "本轮已结束，没有切换模型。"
@@ -654,7 +631,15 @@ const voiceCmdServer = createServer(async (req, res) => {
         op: parsed.value.op,
         groupId: parsed.value.group_id,
       }, readModesRaw());
-      if (managed.next) stageModes(managed.next);
+      if (managed.next) {
+        writeFileSync(modesPath, JSON.stringify(managed.next, null, 2) + "\n");
+        entry.turn.allowModeChange();
+        syncModesFromDisk(entry.turn);
+        // 直接确认本轮已生效的开关，跳过模型按旧模式生成的回复。
+        modeAcknowledgedTurns.add(entry.turn);
+        await sendSegments(input, [textSegment(managed.text)])
+          .catch(err => log("[modes] 发送切换确认失败:", err instanceof Error ? err.message : err));
+      }
       respondJson(res, 200, managed.ok, managed.text);
       return;
     }
@@ -1161,7 +1146,7 @@ async function handleReplyTurn(trigger: TriggeredMessage, turn: ReplyTurn): Prom
       if (!session.fresh && existsSync(session.file)) copyFileSync(session.file, workFile);
       else rmSync(workFile, { force: true });
       const result = await runner.run(prompt, { ...options, sessionFile: workFile });
-      if (result.ok && turn.isCurrent() && existsSync(workFile)) {
+      if (result.ok && turn.isCurrent() && !modeAcknowledgedTurns.has(turn) && existsSync(workFile)) {
         if (normalAtEntry && normalReplyText(result.text, trigger.text) !== result.text) {
           log(`[modes] 本轮内部协议回复未写入群会话 -> ${ctxKey}`);
         } else {
@@ -1179,10 +1164,10 @@ async function handleReplyTurn(trigger: TriggeredMessage, turn: ReplyTurn): Prom
     }
   });
   if (!modeSwitch) pendingByKey.set(ctxKey, task);
-  try {
   let result: PiResult;
   try { result = await task; }
   finally { if (pendingByKey.get(ctxKey) === task) pendingByKey.delete(ctxKey); }
+  if (modeAcknowledgedTurns.has(turn)) return;
   if (!turn.isCurrent()) {
     log(`[modes] 丢弃已失效回复 -> ${ctxKey}`);
     return;
@@ -1262,10 +1247,6 @@ async function handleReplyTurn(trigger: TriggeredMessage, turn: ReplyTurn): Prom
   for (const segs of chunks) {
     if (!turn.isCurrent()) return;
     await sendSegments(trigger, segs, turn).catch((err) => log("[send] 失败:", err.message));
-  }
-  } finally {
-    // 模式文件在回复判定之后再生效，当前这条确认仍按切换前的回合发出。
-    commitModes();
   }
 }
 
@@ -1374,7 +1355,7 @@ async function buildPrompt(
   );
 }
 
-async function sendSegments(trigger: TriggeredMessage, segs: MessageSegment[], turn?: ReplyTurn): Promise<void> {
+async function sendSegments(trigger: Pick<TriggeredMessage, "kind" | "userId" | "groupId">, segs: MessageSegment[], turn?: ReplyTurn): Promise<void> {
   if (turn && !turn.isCurrent()) return;
   // 本轮语音已发出：娱乐模式不再补发文字/表情包
   if (turn?.entertainment && turn.voiceSent()) {

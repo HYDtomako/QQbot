@@ -22,7 +22,7 @@ export interface ModeManageRequest {
 export interface ModeManageResult {
   ok: boolean;
   text: string;
-  /** 有值时桥接应在本轮回复发出后写入 modes.json。拒绝时绝不带这个字段。 */
+  /** 有值时桥接应写入 modes.json，再直接确认已生效的切换。 */
   next?: Record<string, unknown>;
 }
 

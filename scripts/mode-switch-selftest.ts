@@ -80,7 +80,13 @@ function emit(text: string, gid = group, at = true, extra: any[] = []) {
 async function toggle(on: boolean, gid = group) {
   const before = sent.length;
   emit(`${on ? "开启" : "关闭"}娱乐模式`, gid);
-  await waitFor(() => sent.slice(before).some(s => textOf(s).includes(`娱乐模式已${on ? "开启" : "关闭"}`)), "mode acknowledgement");
+  const text = `娱乐模式已${on ? "开启" : "关闭"}：群 ${gid}。`;
+  await waitFor(() => sent.slice(before).some(s => textOf(s).includes(text)), "mode acknowledgement");
+  const acknowledgement = sent.slice(before).find(s => textOf(s).includes(text));
+  assert.equal(acknowledgement.action, "send_msg");
+  assert.deepEqual(acknowledgement.params.message, [{ type: "text", data: { text } }]);
+  const saved = JSON.parse(readFileSync(path.join(temp, "modes.json"), "utf8"));
+  assert.equal(saved.entertainment.groups.includes(gid), on);
 }
 async function ask(key: string, gid = group, prefix = "") {
   emit(prefix + key, gid);
@@ -140,6 +146,7 @@ try {
   assert.match(trace.prompt, /\[回复协议\]/);
   assert.equal(trace.session, sharedSession);
   assert.match(trace.previous, /answer:CASE_NORMAL/);
+  assert.equal(wasSent("旧普通模式额外回复"), false);
   for (const file of oldSessions) assert.equal(readFileSync(file, "utf8"), old);
   assert.ok(sent.some(s => textOf(s).includes("answer:CASE_ENT_IMAGE") && textOf(s).includes("base64://")));
   console.log("PASS main: 两种模式共享近期发言，普通切到娱乐时续接会话并正常发图");
@@ -157,6 +164,7 @@ try {
   assert.match(trace.previous, /answer:CASE_ENT_IMAGE/);
   assert.doesNotMatch(trace.previous, /CASE_ENT_HOLD|CASE_ENT_QUEUED/);
   assert.doesNotMatch(trace.prompt, /\[回复协议\]/);
+  assert.equal(sent.filter(s => textOf(s).includes("base64://")).length, 1);
   assert.equal(wasSent("answer:CASE_ENT_HOLD"), false);
   assert.equal(wasSent("answer:CASE_ENT_QUEUED"), false);
   assert.equal(calls().some(c => c.key === "CASE_ENT_QUEUED"), false);
