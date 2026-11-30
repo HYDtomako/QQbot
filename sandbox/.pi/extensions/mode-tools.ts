@@ -52,7 +52,7 @@ export default function modeToolsExtension(pi: ExtensionAPI) {
       "只填写 op。不要填写提问者 QQ；桥接按这一轮会话判断是谁，模型填了也无效。",
       "群聊里不要填 group_id，目标群就是当前会话。私聊里院长指定了群就填 group_id，没指定就省略，桥接用默认群。",
       "问哪些群开了娱乐模式 → op=status；说开启/打开 → op=on；说关闭/退出 → op=off。",
-      "工具返回什么就如实转告，不要自行补充没有发生的结果。",
+      "开启或关闭成功时，桥接会直接发送确认，本轮结束。查询状态或执行失败时，如实转告工具结果。",
     ],
     parameters: SCHEMA,
     async execute(_id, params) {

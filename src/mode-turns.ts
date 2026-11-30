@@ -3,6 +3,8 @@ export interface ReplyTurn {
   readonly signal: AbortSignal;
   isCurrent(): boolean;
   finish(): void;
+  /** 让发起切换的模型调用收到这次工具的结果。 */
+  allowModeChange(): void;
   /** 本回合已成功发出语音：之后的文字/表情包不再补发。 */
   markVoiceSent(): void;
   /** 本回合是否已经发过语音。 */
@@ -12,7 +14,7 @@ export interface ReplyTurn {
 /** 切换会永久作废旧 turn；即使模式随后切回，旧 signal 也不会恢复。 */
 export class ModeTurns {
   private readonly entertainment: (groupId: string) => boolean;
-  private readonly active = new Set<{ groupId?: string; controller: AbortController }>();
+  private readonly active = new Set<{ groupId?: string; controller: AbortController; turn: ReplyTurn }>();
   private closed = false;
 
   constructor(entertainment: (groupId: string) => boolean) {
@@ -21,24 +23,28 @@ export class ModeTurns {
 
   begin(groupId?: string): ReplyTurn {
     let voiceSent = false;
-    const entry = { groupId, controller: new AbortController() };
+    let allowedModeChange = false;
+    const controller = new AbortController();
     const entertainment = groupId !== undefined && this.entertainment(groupId);
-    if (this.closed) entry.controller.abort();
-    else this.active.add(entry);
-    return {
+    const turn: ReplyTurn = {
       entertainment,
-      signal: entry.controller.signal,
-      isCurrent: () => !this.closed && !entry.controller.signal.aborted
-        && (groupId === undefined || entertainment === this.entertainment(groupId)),
+      signal: controller.signal,
+      isCurrent: () => !this.closed && !controller.signal.aborted
+        && (allowedModeChange || groupId === undefined || entertainment === this.entertainment(groupId)),
       finish: () => { this.active.delete(entry); },
+      allowModeChange: () => { allowedModeChange = true; },
       markVoiceSent: () => { voiceSent = true; },
       voiceSent: () => voiceSent,
     };
+    const entry = { groupId, controller, turn };
+    if (this.closed) controller.abort();
+    else this.active.add(entry);
+    return turn;
   }
 
-  invalidate(groupId: string): void {
+  invalidate(groupId: string, except?: ReplyTurn): void {
     for (const entry of this.active) {
-      if (entry.groupId !== groupId) continue;
+      if (entry.groupId !== groupId || entry.turn === except) continue;
       this.active.delete(entry);
       entry.controller.abort("群聊模式已切换");
     }
