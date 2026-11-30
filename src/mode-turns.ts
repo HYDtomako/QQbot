@@ -50,8 +50,3 @@ export class ModeTurns {
     this.active.clear();
   }
 }
-
-export function groupSessionKey(groupId: string, entertainment: boolean): string {
-  // v2 不读取或摘要旧的混合会话；旧文件保留，不在升级时删除用户记录。
-  return `mode-v2-${entertainment ? "ent" : "normal"}-group-${groupId}`;
-}
