@@ -52,7 +52,7 @@ const groupLastBotAt = new Map<string, number>(); // 每群：机器人上次说
 // ── 娱乐模式·主动插话：拿麦麦（MaiBot）的逻辑回归门控试跑（只对开了娱乐模式的群）──
 const ENT_RECENT_WINDOW_MS = 300_000;
 const ENT_REPLY_FREQUENCY = Math.min(1, Math.max(0, config.entertainment?.replyFrequency ?? 0.3));
-// 文字+图时丢字只发图的概率（0~1，默认 0.3）；纯图回复本来就不受影响
+// 主动插话的纯情绪反应可用表情包替代文字（0~1，默认 0.3）。
 const ENT_STICKER_ONLY_PROBABILITY = resolveStickerOnlyProbability(config.entertainment?.media?.stickerOnlyProbability);
 
 // ── 娱乐模式·被戳一戳：按窗口内次数冷/温/热三档降级 + 群冷却（判定见 ./poke.ts）──
@@ -174,7 +174,7 @@ async function proactiveSay(gid: string): Promise<void> {
       `\n${MEDIA_CONTEXT_RULES}\n最近消息：\n${ctx}`;
     const result = await runner.run(prompt, { mode: "web", model: modelRegistry[currentModel], env: botEnv(), signal: turn.signal });
     if (!result.ok || !turn.isCurrent()) return;
-    await sendEntertainmentReply(gid, result.text ?? "", choices, "主动插话", turn);
+    await sendEntertainmentReply(gid, result.text, choices, "proactive", turn);
   } catch (err) {
     log("[ent] 主动插话失败:", err instanceof Error ? err.message : err);
   } finally {
@@ -311,8 +311,11 @@ async function sendPokeReply(gid: string, text: string, turn: ReplyTurn): Promis
  * 表情包按 ID 校验后发送原文件字节；图片被明确拒绝时回退纯文字；协议解析不了整条放弃。
  * 纯文字回复在发送前尝试语音（tts 关闭或条件不满足时完全按原路径发文字）。
  */
-async function sendEntertainmentReply(gid: string, raw: string, choices: StickerEntry[], label: string, turn: ReplyTurn): Promise<void> {
+async function sendEntertainmentReply(
+  gid: string, raw: string, choices: StickerEntry[], source: "addressed" | "proactive", turn: ReplyTurn,
+): Promise<void> {
   if (!turn.entertainment || !turn.isCurrent()) return;
+  const label = source === "addressed" ? "接话" : "主动插话";
   // 本轮已经用语音回复过（voice_send 成功）：文字和表情包都不再补发，直接结束
   if (turn.voiceSent()) {
     log(`[ent] 本轮已发语音，跳过${label}文字/表情包 -> 群 ${gid}`);
@@ -323,8 +326,16 @@ async function sendEntertainmentReply(gid: string, raw: string, choices: Sticker
     log(`[ent] 忽略无法解析的回复 -> 群 ${gid}`);
     return;
   }
-  const text = redactSensitive(stripMarkdown(reply.text)).trim();
-  let sticker = reply.sticker ? choices.find((c) => c.id === reply.sticker) : undefined;
+  const answer = redactSensitive(stripMarkdown(reply.text)).trim();
+  const needsAnswer = source === "addressed" && !answer;
+  const text = needsAnswer ? "刚才没答上，能再问我一次吗？" : answer;
+  if (!text) {
+    log(`[ent] 放弃插话 -> 群 ${gid}`);
+    return;
+  }
+  let sticker = !needsAnswer && text.length <= MAX_SEGMENT_LEN
+    ? choices.find((c) => c.id === reply.sticker)
+    : undefined;
   let image: MessageSegment | undefined;
   if (sticker) {
     try {
@@ -334,14 +345,10 @@ async function sendEntertainmentReply(gid: string, raw: string, choices: Sticker
       sticker = undefined;
     }
   }
-  if (!text && !image) {
-    log(`[ent] 放弃插话 -> 群 ${gid}`);
-    return;
-  }
-  // 文字+可用图片时才可能丢字纯图；纯图回复本来就走纯图，不额外掷骰子
-  let stickerOnly = !!image && !!text && shouldSendStickerOnly(ENT_STICKER_ONLY_PROBABILITY);
+  // 仅主动插话的简短情绪反应可以按概率用图替换。
+  let stickerOnly = source === "proactive" && !!image && shouldSendStickerOnly(text, ENT_STICKER_ONLY_PROBABILITY);
   try {
-    if (!image && text && await trySendEntertainmentVoice(gid, text, turn)) {
+    if (!image && await trySendEntertainmentVoice(gid, text, turn)) {
       recordEntertainmentDelivery(gid, text, null);
       log(`[ent] ${label}（语音）-> 群 ${gid}: ${text.length} 字`);
       return;
@@ -356,10 +363,10 @@ async function sendEntertainmentReply(gid: string, raw: string, choices: Sticker
       let sent = await client.sendMessage({
         message_type: "group",
         group_id: gid,
-        message: stickerOnly ? [image!] : [...(text ? [textSegment(text)] : []), ...(image ? [image] : [])],
+        message: stickerOnly ? [image!] : [textSegment(text), ...(image ? [image] : [])],
       });
       // 超时或断线无法确认送达，只对明确的 API 拒绝回退，避免重复发送
-      if ((sent.status !== "ok" || sent.retcode !== 0) && image && text) {
+      if ((sent.status !== "ok" || sent.retcode !== 0) && image) {
         if (!turn.isCurrent()) return;
         log(stickerOnly ? `[ent] 纯图发送失败，回退文字 -> 群 ${gid}` : `[ent] 图片发送被拒绝，回退文字 -> 群 ${gid}`);
         sent = await client.sendMessage({ message_type: "group", group_id: gid, message: [textSegment(text)] });
@@ -1145,7 +1152,17 @@ async function handleReplyTurn(trigger: TriggeredMessage, turn: ReplyTurn): Prom
     try {
       if (!session.fresh && existsSync(session.file)) copyFileSync(session.file, workFile);
       else rmSync(workFile, { force: true });
-      const result = await runner.run(prompt, { ...options, sessionFile: workFile });
+      let result = await runner.run(prompt, { ...options, sessionFile: workFile });
+      if (turn.entertainment && result.ok && turn.isCurrent() && !modeAcknowledgedTurns.has(turn) && !turn.voiceSent()) {
+        const reply = parseEntertainmentReply(result.text);
+        if (reply.valid && !redactSensitive(stripMarkdown(reply.text)).trim()) {
+          const retry = await runner.run(
+            "[补答本轮群聊] 对方刚才点名找你。根据本轮发言和已有上下文，把应该给对方的答案或接话写进 text。只返回 JSON 对象，sticker 为 null。",
+            { mode: "none", model: options.model, sessionFile: workFile, signal: turn.signal },
+          );
+          if (retry.ok && parseEntertainmentReply(retry.text).text.trim()) result = retry;
+        }
+      }
       if (result.ok && turn.isCurrent() && !modeAcknowledgedTurns.has(turn) && existsSync(workFile)) {
         if (normalAtEntry && normalReplyText(result.text, trigger.text) !== result.text) {
           log(`[modes] 本轮内部协议回复未写入群会话 -> ${ctxKey}`);
@@ -1212,13 +1229,13 @@ async function handleReplyTurn(trigger: TriggeredMessage, turn: ReplyTurn): Prom
     /* 无图片则按文本发送 */
   }
 
-  // 娱乐模式群：按回复协议解析（文本/表情包/沉默），像普通群友一样直接发，不打卡片、不 @ 提问者
+  // 娱乐模式群的点名回复直接发到群里，保留回答文字，可附表情包。
   if (turn.entertainment) {
     if (!result.ok) {
       log(`[ent] 接话生成失败 -> 群 ${trigger.groupId}`);
       return;
     }
-    await sendEntertainmentReply(trigger.groupId!, result.text ?? "", stickerLibrary.available(trigger.groupId!), "接话", turn);
+    await sendEntertainmentReply(trigger.groupId!, result.text, stickerLibrary.available(trigger.groupId!), "addressed", turn);
     return;
   }
 
@@ -1346,7 +1363,7 @@ async function buildPrompt(
       `这个群开着语音，你能用 voice_send 工具把要说的话直接读出来发成语音：院长或白名单的人让你「用语音说/发句语音」就直接调它，把要读的原文放进 text，别先写道歉或解释，也别说「我只能打字/我发不了语音」，能不能发以工具返回为准。\n` +
       `工具返回成功后，本轮就到此为止：不要再发任何文字，也不要发表情包，别再回「好」之类确认——语音本身已经是你的回复。\n` +
       `${MEDIA_CONTEXT_RULES}\n${chatBlock}发言者：${who}${entSaid}${linkBlock}${quoteBlock}` +
-      stickerPrompt(stickerLibrary.available(trigger.groupId!))
+      stickerPrompt(stickerLibrary.available(trigger.groupId!), true)
     );
   }
   return (

@@ -7,11 +7,15 @@ if (process.env.SMOKE_CALLS) {
   appendFileSync(process.env.SMOKE_CALLS, JSON.stringify({ prompt }) + "\n");
 }
 let out = "咕嘎接一句";
-if (prompt.includes("SMOKE_BAD")) out = '{"text":';
+if (prompt.startsWith("[补答本轮群聊]")) out = '{"text":"我是香企鹅，平时在群里帮忙答疑和查课表。","sticker":null}';
+else if (prompt.includes("SMOKE_BAD")) out = '{"text":';
 else if (prompt.includes("SMOKE_SILENCE")) out = '{"text":"","sticker":null}';
 else if (prompt.includes("SMOKE_UNKNOWN")) out = '{"text":"安全文字","sticker":"nope"}';
 else if (prompt.includes("SMOKE_MISSING")) out = '{"text":"回退吧","sticker":"bubble"}';
 else if (prompt.includes("SMOKE_PICK")) out = '{"text":"配个图","sticker":"happy"}';
+else if (prompt.includes("SMOKE_LAUGH")) out = '{"text":"哈哈哈","sticker":"happy"}';
+else if (prompt.includes("SMOKE_DISCUSS")) out = '{"text":"我觉得可以先做个小范围测试。","sticker":"happy"}';
+else if (prompt.includes("SMOKE_INTRO")) out = '{"text":"我是香企鹅，平时帮大家查课表。","sticker":"happy"}';
 else if (prompt.includes("SMOKE_PURE_IMAGE")) out = '{"text":"","sticker":"happy"}';
 else if (prompt.includes("SMOKE_GONE")) out = '{"text":"还是说话","sticker":"gone"}';
 else if (prompt.includes("SMOKE_HELLO")) out = '{"text":"在呢在呢","sticker":null}';

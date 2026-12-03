@@ -7,7 +7,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 
 /**
  * 娱乐模式「有时只发图」端到端冒烟（临时副本 + 假 OneBot + 假 pi，不连接真实 QQ）：
- * 概率 1 只发图、概率 0 保持图文、纯图不受影响、纯图发送失败回退文字、图片不可用不进入纯图分支。
+ * 覆盖情绪反应的纯图概率、文字回答保留、点名时模型只选图的补答，以及图片发送回退。
  * 用法：node scripts/stickers-only-smoke-selftest.ts
  */
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -57,7 +57,7 @@ function ymd(): string {
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 }
-function emit(gid: string, text: string): void {
+function emit(gid: string, text: string, addressed = false): void {
   socket!.send(
     JSON.stringify({
       post_type: "message",
@@ -67,7 +67,7 @@ function emit(gid: string, text: string): void {
       message_id: ++counter,
       time: Math.floor(Date.now() / 1000),
       sender: { nickname: "合成用户", role: "member" },
-      message: [{ type: "text", data: { text } }],
+      message: [...(addressed ? [{ type: "at", data: { qq: bot } }] : []), { type: "text", data: { text } }],
     }),
   );
 }
@@ -155,18 +155,17 @@ try {
     }),
   );
   unlinkSync(path.join(temp, "stickers", "gone.png"));
-  writeFileSync(path.join(temp, "modes.json"), JSON.stringify({ entertainment: { groups: ["g1", "g2", "g3", "g4", "g5", "g6"] } }));
+  writeFileSync(path.join(temp, "modes.json"), JSON.stringify({ entertainment: { groups: ["g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9"] } }));
 
-  // ══ 概率 1：文字+图 → 只发图 ══
+  // ══ 概率 1：简短情绪反应可只发图 ══
   await startBot(1);
 
-  emit("g1", "SMOKE_PICK 吧");
+  emit("g1", "SMOKE_LAUGH");
   await waitFor(() => sentTo("g1").length > 0, "g1 只发图");
   assert.equal(sentTo("g1").length, 1);
   const onlyImage = msgsTo("g1")[0];
   assert.deepEqual(onlyImage.map((s) => s.type), ["image"]);
   assert.equal(onlyImage[0].data.file, "base64://" + HAPPY.toString("base64"));
-  assert.ok(!JSON.stringify(onlyImage).includes("配个图"), "纯图不能带被丢弃的文字");
   await waitFor(() => output.includes("[ent] 主动插话 -> 群 g1: [表情包]"), "g1 纯图日志");
   await waitFor(() => botChatLines("g1").join("\n").includes("[表情包]"), "g1 记账为表情包");
   assert.deepEqual(botChatLines("g1"), ["[表情包]"]);
@@ -174,15 +173,15 @@ try {
 
   // ── 纯图发送被 API 拒绝：用刚丢弃的文字回退发送 ──
   rejectImageGroups.add("g2");
-  emit("g2", "SMOKE_PICK 吧");
+  emit("g2", "SMOKE_LAUGH");
   await waitFor(() => msgsTo("g2").length >= 2, "g2 纯图被拒后回退文字");
   const [rejectedTry, fallbackTry] = msgsTo("g2");
   assert.deepEqual(rejectedTry.map((s) => s.type), ["image"], "第一次只发图");
   assert.deepEqual(fallbackTry.map((s) => s.type), ["text"], "回退只发文字");
-  assert.equal(fallbackTry[0].data.text, "配个图");
+  assert.equal(fallbackTry[0].data.text, "哈哈哈");
   await waitFor(() => output.includes("[ent] 纯图发送失败，回退文字 -> 群 g2"), "g2 回退日志");
-  await waitFor(() => botChatLines("g2").join("\n").includes("配个图"), "g2 回退记账");
-  assert.deepEqual(botChatLines("g2"), ["配个图"]);
+  await waitFor(() => botChatLines("g2").join("\n").includes("哈哈哈"), "g2 回退记账");
+  assert.deepEqual(botChatLines("g2"), ["哈哈哈"]);
   console.log("PASS 纯图失败：图片被拒后用刚丢弃的文字回退发送，文字不丢、记账按文字");
 
   // ── 图片不可用：不进入纯图分支，老老实实发文字 ──
@@ -195,34 +194,49 @@ try {
   assert.deepEqual(botChatLines("g3"), ["还是说话"]);
   console.log("PASS 图片不可用：清单校验过滤缺文件，不进入纯图分支，照常发文字");
 
-  // ── 纯图回复不受概率影响：仍然是只有一张图 ──
-  emit("g4", "SMOKE_PURE_IMAGE");
-  await waitFor(() => msgsTo("g4").length > 0, "g4 纯图回复");
-  assert.equal(msgsTo("g4").length, 1);
-  assert.deepEqual(msgsTo("g4")[0].map((s) => s.type), ["image"]);
-  await waitFor(() => botChatLines("g4").join("\n").includes("[表情包]"), "g4 纯图记账");
-  assert.deepEqual(botChatLines("g4"), ["[表情包]"]);
-  console.log("PASS 纯图回复：本来就没有文字，概率 1 时照常只发一张图");
+  emit("g4", "大家说这个方案怎么样 SMOKE_PURE_IMAGE");
+  await waitFor(() => output.includes("[ent] 放弃插话 -> 群 g4"), "g4 主动讨论缺少文字");
+  assert.equal(msgsTo("g4").length, 0);
+  assert.deepEqual(botChatLines("g4"), []);
+  console.log("PASS 概率 1：主动接话如果只选了图，没有文字，保持安静");
+
+  emit("g7", "介绍一下自己 SMOKE_INTRO", true);
+  await waitFor(() => msgsTo("g7").length > 0, "g7 点名介绍自己");
+  assert.deepEqual(msgsTo("g7")[0].map((s) => s.type), ["text", "image"]);
+  assert.equal(msgsTo("g7")[0][0].data.text, "我是香企鹅，平时帮大家查课表。");
+  console.log("PASS 概率 1：点名要求自我介绍时，保留完整回答和配图");
+
+  emit("g8", "大家说这个方案怎么样 SMOKE_DISCUSS");
+  await waitFor(() => msgsTo("g8").length > 0, "g8 主动接话讨论");
+  assert.deepEqual(msgsTo("g8")[0].map((s) => s.type), ["text", "image"]);
+  assert.equal(msgsTo("g8")[0][0].data.text, "我觉得可以先做个小范围测试。");
+  console.log("PASS 概率 1：主动参与讨论时也保留看法和配图");
+
+  emit("g9", "介绍一下自己 SMOKE_PURE_IMAGE", true);
+  await waitFor(() => msgsTo("g9").length > 0, "g9 纯图改为文字补答");
+  assert.equal(msgsTo("g9").length, 1);
+  assert.deepEqual(msgsTo("g9")[0].map((s) => s.type), ["text"]);
+  assert.equal(msgsTo("g9")[0][0].data.text, "我是香企鹅，平时在群里帮忙答疑和查课表。");
+  console.log("PASS 点名回复若只选了图，会补生成一条文字回答");
 
   await stopBot();
 
   // ══ 概率 0：文字+图保持原样 ══
   await startBot(0);
 
-  emit("g5", "SMOKE_PICK 吧");
+  emit("g5", "SMOKE_LAUGH");
   await waitFor(() => msgsTo("g5").length > 0, "g5 图文");
   assert.equal(msgsTo("g5").length, 1);
   assert.deepEqual(msgsTo("g5")[0].map((s) => s.type), ["text", "image"]);
-  assert.equal(msgsTo("g5")[0][0].data.text, "配个图");
-  await waitFor(() => botChatLines("g5").join("\n").includes("配个图 [表情包]"), "g5 图文记账");
-  assert.deepEqual(botChatLines("g5"), ["配个图 [表情包]"]);
+  assert.equal(msgsTo("g5")[0][0].data.text, "哈哈哈");
+  await waitFor(() => botChatLines("g5").join("\n").includes("哈哈哈 [表情包]"), "g5 图文记账");
+  assert.deepEqual(botChatLines("g5"), ["哈哈哈 [表情包]"]);
   console.log("PASS 概率 0：文字+图按原样一起发送，记账保持「文字 [表情包]」");
 
   emit("g6", "SMOKE_PURE_IMAGE");
-  await waitFor(() => msgsTo("g6").length > 0, "g6 纯图");
-  assert.equal(msgsTo("g6").length, 1);
-  assert.deepEqual(msgsTo("g6")[0].map((s) => s.type), ["image"]);
-  console.log("PASS 概率 0：纯图回复同样不受影响，仍只发一张图");
+  await waitFor(() => output.includes("[ent] 放弃插话 -> 群 g6"), "g6 主动插话缺少文字");
+  assert.equal(msgsTo("g6").length, 0);
+  console.log("PASS 概率 0：模型只选图也不能绕过纯图概率");
 
   console.log("stickers-only-smoke-selftest: all passed（临时副本 + 假 OneBot + 假 pi，未连接 QQ）");
 } finally {
