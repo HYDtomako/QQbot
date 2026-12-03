@@ -140,8 +140,11 @@ export function resolveStickerOnlyProbability(value: unknown): number {
   return Math.min(1, Math.max(0, n));
 }
 
-/** 文字+图时是否丢字只发图：概率 ≤0 恒 false，≥1 恒 true，其余掷一次骰子。 */
-export function shouldSendStickerOnly(probability: number, random: () => number = Math.random): boolean {
+const STICKER_REACTION = /^(?:哈{2,}|嘿{2,}|嘻{2,}|呜{2,}|哇+|咕+嘎+)[.!。！…~～]*$/;
+
+/** 只有整句是笑声或感叹时，才可能用附带的图替代文字。 */
+export function shouldSendStickerOnly(text: string, probability: number, random: () => number = Math.random): boolean {
+  if (!STICKER_REACTION.test(text.trim())) return false;
   const p = resolveStickerOnlyProbability(probability);
   if (p <= 0) return false;
   if (p >= 1) return true;
@@ -211,18 +214,19 @@ export function parseEntertainmentReply(raw: string, candidates: readonly { id: 
 }
 
 /** 拼给模型的回复协议说明与本轮可选表情包清单。 */
-export function stickerPrompt(choices: StickerEntry[]): string {
+export function stickerPrompt(choices: StickerEntry[], addressed = false): string {
   const list = choices.length
     ? `本轮可选表情包：\n${choices.map((s) => `- ${s.id}（${s.name}）${s.description ? `：${s.description}` : ""}`).join("\n")}\n`
     : `本轮没有可用表情包。\n`;
   const pick = choices.length ? "sticker 只能为上述 ID 或 null" : "sticker 只能为 null";
+  const rules = addressed
+    ? `这轮有人点名找你，必须在 text 里回应本次发言。遇到提问、介绍、讨论或请求时，先把答案、看法或结果说清楚，即使对方没用问号也一样。表情包可以配在回应后。语音或模式切换工具已成功发出回复时，本轮输出空 text 和 null sticker。`
+    : `有合适的时机才接话。涉及提问、解释或讨论时，在 text 里写清你的回答或看法。遇到玩笑或轻松闲聊，只想笑一下或感叹时，也在 text 里写出自然的反应（如「哈哈哈」），再按语境选图。text 留空只用于沉默，此时 sticker 为 null。`;
   return (
     `\n[回复协议] 本轮只返回一个 JSON 对象：{"text":"要说的话","sticker":null}，不要代码围栏或解释。` +
     `text 只能是要说的话本身（纯文本）：禁止写 "[表情包:…]"、"表情包:…"、"（表情包）" 之类的内部标注，` +
     `那是内部协议，发到群里会被当成乱码；选图只走 sticker 字段，绝不把标注写进 text。` +
-    `text 是自然、简短的纯文本；${pick}，不能写路径或 URL；只发图时 text 置空，` +
-    `允许整轮只发一张贴切的图来表达反馈，不必为了凑字数再写文字；` +
-    `没有贴切的图就正常说话，别按关键词机械选图；图已经把意思表达完整就不要再用文字重复解释；` +
-    `决定沉默时返回 {"text":"","sticker":null}。\n${list}`
+    `text 是自然的纯文本；${pick}，不能写路径或 URL。没有贴切的图就正常说话，别按关键词机械选图。` +
+    `${rules}\n${list}`
   );
 }

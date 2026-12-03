@@ -124,19 +124,26 @@ try {
   const noRoll = () => {
     throw new Error("边界值不应掷骰子");
   };
-  assert.equal(shouldSendStickerOnly(0, noRoll), false);
-  assert.equal(shouldSendStickerOnly(-3, noRoll), false);
-  assert.equal(shouldSendStickerOnly(1, noRoll), true);
-  assert.equal(shouldSendStickerOnly(5, noRoll), true);
-  assert.equal(shouldSendStickerOnly(0.5, () => 0.49), true);
-  assert.equal(shouldSendStickerOnly(0.5, () => 0.5), false);
-  console.log("PASS 纯图概率：默认 0.3、越界夹到 0/1，0 与 1 不掷骰子，中间值按随机数决定");
+  assert.equal(shouldSendStickerOnly("哈哈哈", 0, noRoll), false);
+  assert.equal(shouldSendStickerOnly("哈哈哈", -3, noRoll), false);
+  assert.equal(shouldSendStickerOnly("哈哈哈！", 1, noRoll), true);
+  assert.equal(shouldSendStickerOnly("咕嘎", 5, noRoll), true);
+  assert.equal(shouldSendStickerOnly("哈哈哈", 0.5, () => 0.49), true);
+  assert.equal(shouldSendStickerOnly("哈哈哈", 0.5, () => 0.5), false);
+  for (const text of ["", "我是香企鹅", "可以", "哈哈哈，我觉得可以", "哇？"]) {
+    assert.equal(shouldSendStickerOnly(text, 1, noRoll), false, text);
+  }
+  console.log("PASS 纯图概率：只有简单情绪反应才可按概率只发图");
 
   // ── 提示词生成 ──
   const withChoices = stickerPrompt(lib.available("g7"));
   assert.match(withChoices, /happy（开心）/);
   assert.match(withChoices, /sticker 只能为上述 ID 或 null/);
-  assert.match(withChoices, /允许整轮只发一张贴切的图来表达反馈/);
+  assert.match(withChoices, /在 text 里写出自然的反应/);
+  assert.match(withChoices, /text 留空只用于沉默/);
+  const addressed = stickerPrompt(lib.available("g7"), true);
+  assert.match(addressed, /必须在 text 里回应本次发言/);
+  assert.doesNotMatch(addressed, /整轮只发一张/);
   const withoutChoices = stickerPrompt([]);
   assert.match(withoutChoices, /本轮没有可用表情包/);
   assert.match(withoutChoices, /sticker 只能为 null/);
